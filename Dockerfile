@@ -23,7 +23,10 @@ COPY package.json pnpm-lock.yaml ./
 RUN corepack enable && pnpm install --frozen-lockfile --prod
 
 COPY src ./src
+COPY scripts ./scripts
 COPY --chmod=755 entrypoint.sh ./entrypoint.sh
+
+RUN node scripts/patch-openclaw-native-hooks.mjs
 
 RUN useradd -m -s /bin/bash openclaw \
   && chown -R openclaw:openclaw /app \
@@ -40,6 +43,8 @@ ENV HOMEBREW_REPOSITORY="/home/linuxbrew/.linuxbrew/Homebrew"
 
 ENV PORT=8080
 ENV OPENCLAW_ENTRY=/usr/local/lib/node_modules/openclaw/dist/entry.js
+ENV OPENCLAW_HOOK_WRAPPER_PATH=/app/scripts/openclaw-hook-wrapper.mjs
+ENV OPENCLAW_HOOK_MAX_CONCURRENCY=1
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

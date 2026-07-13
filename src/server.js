@@ -26,6 +26,9 @@ const SETUP_PASSWORD = process.env.SETUP_PASSWORD?.trim();
 const LOG_FILE = path.join(STATE_DIR, "server.log");
 const LOG_RING_BUFFER_MAX = 1000;
 const MAX_LOG_FILE_SIZE = 5 * 1024 * 1024;
+const RUN_DOCTOR_ON_BOOT = /^(1|true|yes)$/i.test(
+  process.env.OPENCLAW_RUN_DOCTOR_ON_BOOT?.trim() || "",
+);
 const logRingBuffer = [];
 const sseClients = new Set();
 
@@ -71,6 +74,128 @@ const log = {
   warn: (category, message) => writeLog("WARN", category, message),
   error: (category, message) => writeLog("ERROR", category, message),
 };
+
+function formatBytes(value) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "unknown";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let n = Number(value);
+  let unit = 0;
+  while (n >= 1024 && unit < units.length - 1) {
+    n /= 1024;
+    unit++;
+  }
+  return `${n.toFixed(unit === 0 ? 0 : 1)}${units[unit]}`;
+}
+
+function readText(file) {
+  try {
+    return fs.readFileSync(file, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
+function readNumber(file) {
+  const value = readText(file);
+  if (!value || value === "max") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function readCgroupMemory() {
+  const base = "/sys/fs/cgroup";
+  const eventsRaw = readText(path.join(base, "memory.events")) || "";
+  const events = {};
+  for (const line of eventsRaw.split("\n")) {
+    const [key, value] = line.trim().split(/\s+/);
+    if (key && value !== undefined) events[key] = Number(value);
+  }
+  return {
+    current: readNumber(path.join(base, "memory.current")),
+    peak: readNumber(path.join(base, "memory.peak")),
+    max: readNumber(path.join(base, "memory.max")),
+    events,
+  };
+}
+
+function readProcStatus(pid) {
+  const status = readText(`/proc/${pid}/status`);
+  if (!status) return null;
+  const out = { pid };
+  for (const line of status.split("\n")) {
+    const match = line.match(/^([^:]+):\s+(.+)$/);
+    if (!match) continue;
+    const [, key, value] = match;
+    if (key === "Name") out.name = value;
+    if (key === "State") out.state = value;
+    if (key === "VmRSS") out.rssKb = Number.parseInt(value, 10);
+    if (key === "VmHWM") out.hwmKb = Number.parseInt(value, 10);
+    if (key === "VmSize") out.vmsizeKb = Number.parseInt(value, 10);
+    if (key === "Threads") out.threads = Number.parseInt(value, 10);
+  }
+  return out;
+}
+
+function describeProc(pid) {
+  if (!pid) return "none";
+  const stat = readProcStatus(pid);
+  if (!stat) return `pid=${pid} unavailable`;
+  return [
+    `pid=${pid}`,
+    `name=${stat.name || "unknown"}`,
+    `rss=${formatBytes((stat.rssKb || 0) * 1024)}`,
+    `hwm=${formatBytes((stat.hwmKb || 0) * 1024)}`,
+    `vmsize=${formatBytes((stat.vmsizeKb || 0) * 1024)}`,
+    `threads=${stat.threads ?? "unknown"}`,
+    `state=${stat.state || "unknown"}`,
+  ].join(" ");
+}
+
+function topProcesses(limit = 8) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name));
+  } catch {
+    return [];
+  }
+
+  return entries
+    .map((pid) => {
+      const stat = readProcStatus(pid);
+      if (!stat) return null;
+      const cmdline = readText(`/proc/${pid}/cmdline`);
+      return {
+        pid,
+        name: stat.name || "unknown",
+        rssKb: stat.rssKb || 0,
+        hwmKb: stat.hwmKb || 0,
+        cmd: cmdline ? cmdline.replace(/\0/g, " ").slice(0, 140) : "",
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.rssKb - a.rssKb)
+    .slice(0, limit);
+}
+
+function logMemorySnapshot(category, label, opts = {}) {
+  const cgroup = readCgroupMemory();
+  const wrapper = process.memoryUsage();
+  const eventSummary = Object.entries(cgroup.events || {})
+    .map(([key, value]) => `${key}=${value}`)
+    .join(",");
+  log.info(
+    category,
+    `${label} memory cgroup current=${formatBytes(cgroup.current)} peak=${formatBytes(cgroup.peak)} max=${formatBytes(cgroup.max)} events=${eventSummary || "unknown"} wrapper rss=${formatBytes(wrapper.rss)} heapUsed=${formatBytes(wrapper.heapUsed)} external=${formatBytes(wrapper.external)} gateway=${describeProc(gatewayProc?.pid)}`,
+  );
+  if (opts.topProcesses) {
+    for (const proc of topProcesses(opts.limit || 8)) {
+      log.info(
+        category,
+        `${label} top pid=${proc.pid} name=${proc.name} rss=${formatBytes(proc.rssKb * 1024)} hwm=${formatBytes(proc.hwmKb * 1024)} cmd=${proc.cmd}`,
+      );
+    }
+  }
+}
 
 function resolveGatewayToken() {
   const envTok = process.env.OPENCLAW_GATEWAY_TOKEN?.trim();
@@ -323,8 +448,12 @@ async function startGateway() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
 
-  const stopResult = await runCmd(OPENCLAW_NODE, clawArgs(["gateway", "stop"]));
+  logMemorySnapshot("startup", "before gateway stop", { topProcesses: true });
+  const stopResult = await runCmd(OPENCLAW_NODE, clawArgs(["gateway", "stop"]), {
+    monitorLabel: "gateway stop",
+  });
   log.info("gateway", `stop existing gateway exit=${stopResult.code}`);
+  logMemorySnapshot("startup", "after gateway stop", { topProcesses: true });
 
   const args = [
     "gateway",
@@ -359,6 +488,7 @@ async function startGateway() {
   log.info("gateway", `STATE_DIR: ${STATE_DIR}`);
   log.info("gateway", `WORKSPACE_DIR: ${WORKSPACE_DIR}`);
   log.info("gateway", `config path: ${configPath()}`);
+  logMemorySnapshot("startup", "after gateway spawn", { topProcesses: true });
 
   gatewayProc.on("error", (err) => {
     log.error("gateway", `spawn error: ${String(err)}`);
@@ -366,7 +496,12 @@ async function startGateway() {
   });
 
   gatewayProc.on("exit", (code, signal) => {
-    log.error("gateway", `exited code=${code} signal=${signal}`);
+    const derivedExit = code ?? (signal === "SIGKILL" ? 137 : signal === "SIGTERM" ? 143 : null);
+    log.error(
+      "gateway",
+      `exited code=${code} signal=${signal} derivedExit=${derivedExit} uptimeMs=${Date.now() - gatewayLastStartTime} final=${describeProc(gatewayProc?.pid)}`,
+    );
+    logMemorySnapshot("gateway", "gateway exit", { topProcesses: true });
     const uptime = Date.now() - gatewayLastStartTime;
     gatewayProc = null;
     if (!shuttingDown && !intentionalRestart && isConfigured()) {
@@ -942,7 +1077,13 @@ function buildOnboardArgs(payload) {
 
 function runCmd(cmd, args, opts = {}) {
   return new Promise((resolve) => {
-    const { autoInputs: _autoInputs, onOutput, stripOutput, ...spawnOpts } = opts;
+    const {
+      autoInputs: _autoInputs,
+      onOutput,
+      stripOutput,
+      monitorLabel,
+      ...spawnOpts
+    } = opts;
     const proc = childProcess.spawn(cmd, args, {
       ...spawnOpts,
       env: {
@@ -953,6 +1094,24 @@ function runCmd(cmd, args, opts = {}) {
     });
 
     let out = "";
+    const startedAt = Date.now();
+    let peakChildRssKb = 0;
+    let peakChildHwmKb = 0;
+    let peakCgroupCurrent = readCgroupMemory().current || 0;
+    let monitor = null;
+    if (monitorLabel) {
+      logMemorySnapshot("cmd", `${monitorLabel} start`, { topProcesses: true });
+      monitor = setInterval(() => {
+        const child = readProcStatus(proc.pid);
+        if (child?.rssKb) peakChildRssKb = Math.max(peakChildRssKb, child.rssKb);
+        if (child?.hwmKb) peakChildHwmKb = Math.max(peakChildHwmKb, child.hwmKb);
+        const cgroup = readCgroupMemory();
+        if (cgroup.current) {
+          peakCgroupCurrent = Math.max(peakCgroupCurrent, cgroup.current);
+        }
+      }, 500);
+      monitor.unref?.();
+    }
     const append = (d) => {
       const rawChunk = d.toString("utf8");
       const streamChunk = stripOutput ? stripAnsi(rawChunk) : rawChunk;
@@ -963,11 +1122,25 @@ function runCmd(cmd, args, opts = {}) {
     proc.stderr?.on("data", append);
 
     proc.on("error", (err) => {
+      if (monitor) clearInterval(monitor);
       out += `\n[spawn error] ${String(err)}\n`;
+      if (monitorLabel) {
+        log.warn("cmd", `${monitorLabel} spawn error after ${Date.now() - startedAt}ms: ${err.message}`);
+      }
       resolve({ code: 127, output: out });
     });
 
-    proc.on("close", (code) => resolve({ code: code ?? 0, output: out }));
+    proc.on("close", (code, signal) => {
+      if (monitor) clearInterval(monitor);
+      if (monitorLabel) {
+        log.info(
+          "cmd",
+          `${monitorLabel} close code=${code ?? "null"} signal=${signal ?? "null"} durationMs=${Date.now() - startedAt} childPeakRss=${formatBytes(peakChildRssKb * 1024)} childPeakHwm=${formatBytes(peakChildHwmKb * 1024)} cgroupPeakDuring=${formatBytes(peakCgroupCurrent)}`,
+        );
+        logMemorySnapshot("cmd", `${monitorLabel} end`, { topProcesses: true });
+      }
+      resolve({ code: code ?? 0, output: out, signal });
+    });
   });
 }
 
@@ -1803,21 +1976,35 @@ const server = app.listen(PORT, () => {
   log.info("wrapper", `listening on port ${PORT}`);
   log.info("wrapper", `setup wizard: http://localhost:${PORT}/setup`);
   log.info("wrapper", `configured: ${isConfigured()}`);
+  log.info("wrapper", `doctor on boot: ${RUN_DOCTOR_ON_BOOT ? "enabled" : "disabled"}`);
+  logMemorySnapshot("startup", "wrapper listening", { topProcesses: true });
   void probeDeviceBootstrapSdk();
 
   if (isConfigured()) {
     (async () => {
-      try {
-        log.info("wrapper", "running openclaw doctor --fix...");
-        const dr = await runCmd(OPENCLAW_NODE, clawArgs(["doctor", "--fix"]));
-        log.info("wrapper", `doctor --fix exit=${dr.code}`);
-        if (dr.output) log.info("wrapper", dr.output);
-      } catch (err) {
-        log.warn("wrapper", `doctor --fix failed: ${err.message}`);
+      if (RUN_DOCTOR_ON_BOOT) {
+        try {
+          log.info("wrapper", "running openclaw doctor --fix because OPENCLAW_RUN_DOCTOR_ON_BOOT is enabled...");
+          const dr = await runCmd(OPENCLAW_NODE, clawArgs(["doctor", "--fix"]), {
+            monitorLabel: "doctor --fix",
+          });
+          log.info("wrapper", `doctor --fix exit=${dr.code}`);
+          if (dr.output) log.info("wrapper", dr.output);
+        } catch (err) {
+          log.warn("wrapper", `doctor --fix failed: ${err.message}`);
+        }
+      } else {
+        log.info(
+          "wrapper",
+          "skipping openclaw doctor --fix on boot; run it manually or set OPENCLAW_RUN_DOCTOR_ON_BOOT=1 for maintenance starts",
+        );
       }
+      logMemorySnapshot("startup", "before ensureGatewayRunning", { topProcesses: true });
       await ensureGatewayRunning();
+      logMemorySnapshot("startup", "after ensureGatewayRunning", { topProcesses: true });
     })().catch((err) => {
       log.error("wrapper", `failed to start gateway at boot: ${err.message}`);
+      logMemorySnapshot("startup", "boot failure", { topProcesses: true });
     });
   }
 });
@@ -1839,6 +2026,7 @@ server.on("upgrade", async (req, socket, head) => {
 
 async function gracefulShutdown(signal) {
   log.info("wrapper", `received ${signal}, shutting down`);
+  logMemorySnapshot("shutdown", `received ${signal}`, { topProcesses: true });
   shuttingDown = true;
 
   if (setupRateLimiter.cleanupInterval) {
@@ -1863,7 +2051,9 @@ async function gracefulShutdown(signal) {
   }
 
   try {
-    const stopResult = await runCmd(OPENCLAW_NODE, clawArgs(["gateway", "stop"]));
+    const stopResult = await runCmd(OPENCLAW_NODE, clawArgs(["gateway", "stop"]), {
+      monitorLabel: "shutdown gateway stop",
+    });
     log.info("wrapper", `gateway stop during shutdown exit=${stopResult.code}`);
   } catch (err) {
     log.warn("wrapper", `gateway stop during shutdown failed: ${err.message}`);
